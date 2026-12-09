@@ -4,7 +4,7 @@
 // 运行：pnpm test
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import nodeOs from 'node:os';
 import nodePath from 'node:path';
@@ -15,7 +15,9 @@ import {
   getSkipReason,
   parseFeedback,
   parseResponse,
+  parseShort,
   resolveConfig,
+  SHORT_SCHEMA,
   type CoachRecord,
   type Complete,
 } from './daemon.ts';
@@ -127,7 +129,7 @@ function fakeComplete(behaviour: 'ok' | 'short-fails' | 'full-fails'): Complete 
     }
     return behaviour === 'short-fails'
       ? Promise.reject(new Error('boom-short'))
-      : Promise.resolve('I suddenly have an idea.');
+      : Promise.resolve(JSON.stringify({ authored: true, revised: 'I suddenly have an idea.' }));
   };
 }
 
@@ -232,6 +234,21 @@ void test('/review 跳过：中文或命令 → 204 空体', async () => {
   });
 });
 
+void test('/review 模型判定整条是贴进来的（短改写 authored: false）→ 204，不调完整反馈、不落记录', async () => {
+  const calls: string[] = [];
+  const complete: Complete = (system) => {
+    calls.push(system.includes('"corrections"') ? 'full' : 'short');
+    return Promise.resolve(JSON.stringify({ authored: false, revised: '' }));
+  };
+  await withServer('model-skip', complete, async (post, dataDirectory) => {
+    const r = await post({ prompt: ENGLISH });
+    assert.equal(r.status, 204);
+    await sleep(100);
+    assert.deepEqual(calls, ['short']);
+    assert.equal(existsSync(nodePath.join(dataDirectory, 'records')), false);
+  });
+});
+
 void test('/review 短改写失败：只回 systemMessage，不附 additionalContext', async () => {
   await withServer('short-fails', fakeComplete('short-fails'), async (post) => {
     const r = await post({ prompt: ENGLISH });
@@ -262,6 +279,20 @@ void test('parseFeedback：剥代码围栏；非 JSON 或缺字段返回 null', 
   assert.deepEqual(parseFeedback(`\`\`\`json\n${JSON.stringify(FEEDBACK)}\n\`\`\``), FEEDBACK);
   assert.equal(parseFeedback('### 原文中译\n...'), null);
   assert.equal(parseFeedback('{"translation":"x"}'), null);
+  assert.deepEqual(parseShort('{"authored":true,"revised":"Fix it."}'), {
+    authored: true,
+    revised: 'Fix it.',
+  });
+  assert.equal(parseShort('Fix it.'), null);
+  assert.equal(parseShort('{"revised":"Fix it."}'), null);
+  // authored 只保留布尔 false；true、缺失或非布尔都不落字段（按他写的算）
+  assert.equal(parseFeedback(JSON.stringify({ ...FEEDBACK, authored: false }))?.authored, false);
+  for (const authored of [true, 'false', undefined]) {
+    assert.equal(
+      'authored' in (parseFeedback(JSON.stringify({ ...FEEDBACK, authored })) ?? {}),
+      false,
+    );
+  }
   // 纠错项不合格（null / 缺字段）也返回 null，走 raw 回退；否则记录页渲染到这条会抛错
   assert.equal(parseFeedback(JSON.stringify({ ...FEEDBACK, corrections: [null] })), null);
   // 分类不在表里或缺失归 other；0.3 前没有 rule 的纠错照常解析
@@ -316,7 +347,21 @@ void test('buildRequest / parseResponse：两种通道的请求形状与取文�
   const ro = buildRequest(o, 'k', 'sys', 'hi', 600);
   assert.equal(ro.url.href, 'https://api.openai.com/v1/chat/completions');
   assert.equal(ro.headers.authorization, 'Bearer k');
-  assert.equal((JSON.parse(ro.body) as Record<string, unknown>).max_completion_tokens, 600);
+  const bo = JSON.parse(ro.body) as Record<string, unknown>;
+  assert.equal(bo.max_completion_tokens, 600);
+  assert.equal(bo.response_format, undefined);
+  // 传了 schema：两条通道各按自己的字段约束输出
+  assert.deepEqual(
+    (JSON.parse(buildRequest(a, 'k', 's', 'u', 1, SHORT_SCHEMA).body) as Record<string, unknown>)
+      .output_config,
+    { format: { type: 'json_schema', schema: SHORT_SCHEMA } },
+  );
+  assert.deepEqual(
+    (JSON.parse(buildRequest(o, 'k', 's', 'u', 1, SHORT_SCHEMA).body) as Record<string, unknown>)
+      .response_format,
+    { type: 'json_schema', json_schema: { name: 'output', strict: true, schema: SHORT_SCHEMA } },
+  );
+  assert.equal(ba.output_config, undefined);
   assert.equal(
     parseResponse(o, JSON.stringify({ choices: [{ message: { content: 'ok' } }] })),
     'ok',

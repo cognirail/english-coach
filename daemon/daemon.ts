@@ -49,13 +49,27 @@ const HAN_CHARS_PER_WORD = 2; // 现代汉语平均词长约 1.5–2 字（北�
 // 英文词 = 不挨数字的字母串：hex id / 带数字的 token（0123abcd…）不算词，否则一串 id 能顶几十个词
 const WORD_RE = /(?<![A-Za-z0-9])[A-Za-z][A-Za-z']*(?![A-Za-z0-9])/g;
 
+// 「他写的」按句子判，不按内容判：短指令、测试用的话也是他写的；只有贴进来的现成文本和标识符不算
+const AUTHORED_RULE_EN =
+  'Set "authored" to true if the message contains at least one English sentence the user typed to the assistant, including short instructions and test prompts such as "Reply with the single word OK". Set it to false only when all English is copied material: pasted commands, terminal or log output, error messages, code, quoted documents or prompts, or identifiers and names (file paths, branch names, config keys) inside Chinese text.';
 export const SHORT_SYSTEM = [
   'You are an English editor for a Chinese software engineer who is writing to an AI coding assistant.',
   'Rewrite the message: fix grammar and word choice, remove redundancy.',
   'Keep every piece of information, the sentence order, and all code identifiers, paths, and quoted text exactly as written.',
   'If a part is ambiguous, keep its original wording.',
-  'Output only the rewritten message, no preamble.',
+  // 规则挡不住的贴进来的内容（中文提问夹英文报错、命令输出）由模型判，和改写同一次调用，不加延迟
+  `${AUTHORED_RULE_EN} Put the rewritten message in "revised".`,
 ].join(' ');
+
+/** JSON schema：两条通道都按它约束输出（Anthropic output_config.format · OpenAI response_format）。 */
+export type JsonSchema = Record<string, unknown>;
+const object = (properties: Record<string, unknown>): JsonSchema => ({
+  type: 'object',
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+});
+export const SHORT_SCHEMA = object({ authored: { type: 'boolean' }, revised: { type: 'string' } });
 
 /** 纠错分类：看板的错误分布与专项练习按它分组。改这张表要同步 ui/pages/app.js 的 CATEGORY_LABEL。 */
 export const CATEGORIES = [
@@ -76,12 +90,30 @@ export type Category = (typeof CATEGORIES)[number];
 
 export const FULL_SYSTEM = [
   '你是一位给中国软件工程师做英文写作辅导的老师。他用英文给 AI 编程助手写消息。',
-  '只输出一个 JSON 对象，不加代码围栏、开场白或结语。四个字段，除 corrections 外都是单个字符串（不是数组）：',
+  '输出一个 JSON 对象，五个字段：',
+  `"authored"：按这条英文规则判（布尔值）：${AUTHORED_RULE_EN}`,
   '"translation"：把他的英文原文逐句翻译成中文，合成一段字符串；写错的地方就按错的意思译，让他看到自己写出来的到底是什么。',
-  `"corrections"：数组，每项 {"from": 原片段, "to": 改法, "category": 分类, "why": 一句中文原因, "rule": 一句中文语法规则}。只列真正的错误和明显不地道的表达，不挑风格；原文里夹的中文片段不是英文错误，不要列；没有就给空数组。category 只能取 ${CATEGORIES.join(' / ')} 之一。rule 写这条错误背后可推广的规则（例：「there is/are 后接名词，单复数跟后面的名词走」），不重复 why 里针对这句的话。`,
+  `"corrections"：数组，每项 {"from": 原片段, "to": 改法, "category": 分类, "why": 一句中文原因, "rule": 一句中文语法规则}。只列真正的错误和明显不地道的表达，不挑风格；原文里夹的中文片段不是英文错误，不要列；他贴进来的报错、命令、日志、工具输出和引用的现成文本不是他写的，也不要列；没有就给空数组。category 只能取 ${CATEGORIES.join(' / ')} 之一。rule 写这条错误背后可推广的规则（例：「there is/are 后接名词，单复数跟后面的名词走」），不重复 why 里针对这句的话。`,
   '"revised"：修正版英文。只修语法和冗余，不改句序，不删信息；代码、路径、引号内文字原样保留。',
   '"revisedTranslation"：修正版的中文翻译。',
 ].join('\n');
+
+export const FULL_SCHEMA = object({
+  authored: { type: 'boolean' },
+  translation: { type: 'string' },
+  corrections: {
+    type: 'array',
+    items: object({
+      from: { type: 'string' },
+      to: { type: 'string' },
+      category: { type: 'string', enum: [...CATEGORIES] },
+      why: { type: 'string' },
+      rule: { type: 'string' },
+    }),
+  },
+  revised: { type: 'string' },
+  revisedTranslation: { type: 'string' },
+});
 
 export interface Correction {
   from: string;
@@ -96,6 +128,7 @@ export interface Feedback {
   corrections: Correction[];
   revised: string;
   revisedTranslation: string;
+  authored?: boolean; // 0.5 前的记录没有，按 true 算
 }
 
 /** 一条记录 = JSONL 的一行。feedback 解析失败时保留模型原文在 raw，生成失败时记 error。 */
@@ -152,10 +185,32 @@ export function parseFeedback(text: string): Feedback | null {
       typeof v.revised === 'string' &&
       typeof v.revisedTranslation === 'string'
     ) {
-      return { ...(v as Feedback), corrections: v.corrections.map((c) => normalizeCorrection(c)) };
+      const { authored, ...rest } = v as Feedback;
+      return {
+        ...rest,
+        corrections: v.corrections.map((c) => normalizeCorrection(c)),
+        // 只认布尔 false：缺字段或模型给了别的值都当他写的，宁可多纠一条也不丢学习样本
+        ...(authored === false ? { authored } : {}),
+      };
     }
   } catch {
     // 不是 JSON：返回 null，调用方把原文存进 raw，记录不丢
+  }
+  return null;
+}
+
+/** 解析短改写（SHORT_SCHEMA）；字段不对返回 null。schema 只约束支持它的端点，网关后的模型仍可能不守。 */
+export function parseShort(text: string): { authored: boolean; revised: string } | null {
+  try {
+    const v = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as Record<
+      string,
+      unknown
+    >;
+    if (typeof v.authored === 'boolean' && typeof v.revised === 'string') {
+      return { authored: v.authored, revised: v.revised };
+    }
+  } catch {
+    // 不是 JSON：返回 null，调用方提示本条未附修正版
   }
   return null;
 }
@@ -165,6 +220,7 @@ export type Complete = (
   user: string,
   maxTokens: number,
   signal: AbortSignal,
+  schema?: JsonSchema, // 给了就让模型按 schema 输出 JSON；练习与 backfill 不传，行为不变
 ) => Promise<string>;
 
 interface HookOutput {
@@ -337,6 +393,7 @@ export function buildRequest(
   system: string,
   user: string,
   maxTokens: number,
+  schema?: JsonSchema,
 ): { url: URL; headers: Record<string, string>; body: string } {
   if (config.provider === 'anthropic') {
     return {
@@ -346,6 +403,9 @@ export function buildRequest(
         model: config.model,
         max_tokens: maxTokens,
         thinking: { type: 'disabled' }, // Haiku 5.5 默认 effort medium，允许关；改写不需要推理，关掉省一截延迟
+        ...(schema === undefined
+          ? {}
+          : { output_config: { format: { type: 'json_schema', schema } } }),
         system,
         messages: [{ role: 'user', content: user }],
       }),
@@ -357,6 +417,14 @@ export function buildRequest(
     body: JSON.stringify({
       model: config.model,
       max_completion_tokens: maxTokens, // 新模型拒收 max_tokens；兼容端点普遍也认这个名字
+      ...(schema === undefined
+        ? {}
+        : {
+            response_format: {
+              type: 'json_schema',
+              json_schema: { name: 'output', strict: true, schema },
+            },
+          }),
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -433,9 +501,9 @@ const agent = new https.Agent({ keepAlive: true, maxSockets: WARM_SOCKETS });
 export function createComplete(config: Config): Complete {
   // key 缓存跟着这一份配置走：换配置就换实例，不会把旧 provider 的 key 发给新端点
   let cachedKey: string | null = null;
-  return async (system, user, maxTokens, signal) => {
+  return async (system, user, maxTokens, signal, schema) => {
     const key = (cachedKey ??= await apiKey(config));
-    const { url, headers, body } = buildRequest(config, key, system, user, maxTokens);
+    const { url, headers, body } = buildRequest(config, key, system, user, maxTokens, schema);
     const res = await new Promise<{ status: number; text: string }>((resolve, reject) => {
       const req = https.request(
         url,
@@ -571,7 +639,13 @@ async function recordFullFeedback(
 ): Promise<void> {
   const record: CoachRecord = { v: 1, ts: at.toISOString(), prompt, corrected, feedback: null };
   try {
-    const full = await options.complete(FULL_SYSTEM, prompt, 1500, withTimeout(FULL_TIMEOUT_MS));
+    const full = await options.complete(
+      FULL_SYSTEM,
+      prompt,
+      1500,
+      withTimeout(FULL_TIMEOUT_MS),
+      FULL_SCHEMA,
+    );
     record.feedback = parseFeedback(full);
     if (record.feedback === null) {
       record.raw = full;
@@ -630,13 +704,16 @@ export function createServer(options: ServerOptions): http.Server {
         return;
       }
       const at = now();
-      let corrected: string;
+      let short: { authored: boolean; revised: string } | null;
       try {
-        corrected = await options.complete(
-          SHORT_SYSTEM,
-          prompt,
-          600,
-          withTimeout(SHORT_TIMEOUT_MS),
+        short = parseShort(
+          await options.complete(
+            SHORT_SYSTEM,
+            prompt,
+            600,
+            withTimeout(SHORT_TIMEOUT_MS),
+            SHORT_SCHEMA,
+          ),
         );
       } catch (error) {
         send(res, 200, {
@@ -644,6 +721,18 @@ export function createServer(options: ServerOptions): http.Server {
         });
         return;
       }
+      if (short === null) {
+        send(res, 200, {
+          systemMessage: 'english-coach: 短改写返回的不是约定的 JSON，本条未附修正版',
+        });
+        return;
+      }
+      // 模型判定整条没有他写的英文：和规则跳过一样，不显示、不记录
+      if (!short.authored) {
+        send(res, 204);
+        return;
+      }
+      const corrected = short.revised.trim();
       send(res, 200, {
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',

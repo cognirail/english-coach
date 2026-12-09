@@ -205,7 +205,12 @@ type Route = (req: http.IncomingMessage, options: UiOptions) => Promise<unknown>
 /** 统计与练习只看现行跳过规则下仍会纠错的记录：规则收紧前录进来的粘贴命令等不算练习。记录页仍看全部。 */
 async function readCoachable(dataDirectory: string): ReturnType<typeof readRecords> {
   const { records, bad } = await readRecords(dataDirectory);
-  return { records: records.filter((r) => getSkipReason(r.prompt) === null), bad };
+  return {
+    records: records.filter(
+      (r) => getSkipReason(r.prompt) === null && r.feedback?.authored !== false,
+    ),
+    bad,
+  };
 }
 
 /** 请求体校验失败转 400；其余错误原样上抛。 */
