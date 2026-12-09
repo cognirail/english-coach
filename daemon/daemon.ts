@@ -733,6 +733,17 @@ export function createServer(options: ServerOptions): http.Server {
         return;
       }
       const corrected = short.revised.trim();
+      // 修正版没有可看的改动就不显示：英文词和原文一模一样（贴进来的报错被原样抄回），
+      // 或原文的中文全没了（模型把中文提问译成英文，不是纠错；prompt 里叫它别译实测无效）。
+      // 完整反馈照常记录，是否手写由它的 authored 定。2026-12-09 回放 98 条：贴进来的 47 条挡掉 46 条
+      if (
+        hasSameEnglishWords(corrected, prompt) ||
+        (HAN_RE.test(prompt) && !HAN_RE.test(corrected))
+      ) {
+        send(res, 204);
+        trackFullFeedback(options, at, prompt, corrected);
+        return;
+      }
       send(res, 200, {
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',
@@ -740,10 +751,7 @@ export function createServer(options: ServerOptions): http.Server {
         },
         systemMessage: `english-coach 修正版：\n${corrected}\n完整反馈：${await dashboardLink(options.dataDirectory)}`,
       });
-      // 脱离响应：完整反馈落当天 JSONL，失败也写一条让人看见
-      const pending = recordFullFeedback(options, at, prompt, corrected);
-      PENDING.add(pending);
-      void pending.finally(() => PENDING.delete(pending));
+      trackFullFeedback(options, at, prompt, corrected);
     })();
   });
 }
@@ -751,6 +759,26 @@ export function createServer(options: ServerOptions): http.Server {
 /** 脱离响应后还在跑的完整反馈；SIGTERM 时等它们写完再退，设置页保存重启不丢记录。 */
 const PENDING = new Set<Promise<void>>();
 const DRAIN_MS = 20_000; // 完整反馈单次请求上限之上留余量
+
+/** 脱离响应：完整反馈落当天 JSONL，失败也写一条让人看见。 */
+function trackFullFeedback(
+  options: ServerOptions,
+  at: Date,
+  prompt: string,
+  corrected: string,
+): void {
+  const pending = recordFullFeedback(options, at, prompt, corrected);
+  PENDING.add(pending);
+  void pending.finally(() => PENDING.delete(pending));
+}
+
+const HAN_RE = /\p{Script=Han}/u;
+const englishWords = (s: string): string => (s.match(WORD_RE) ?? []).join(' ');
+
+/** 两段文字的英文词（WORD_RE）按顺序完全相同：标点、空白、中文的差别不算改动；大小写算（句首大写是一类纠错）。 */
+export function hasSameEnglishWords(a: string, b: string): boolean {
+  return englishWords(a) === englishWords(b);
+}
 
 /** 本机 socket 上应答 /health 的 daemon 的 pid；没人应答返回 null。 */
 // 每个版本装在各自的目录里：/health 报出脚本路径，start 据此认出升级前的旧 daemon 并换掉

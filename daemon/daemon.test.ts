@@ -17,6 +17,7 @@ import {
   parseResponse,
   parseShort,
   resolveConfig,
+  hasSameEnglishWords,
   SHORT_SCHEMA,
   type CoachRecord,
   type Complete,
@@ -247,6 +248,51 @@ void test('/review 模型判定整条是贴进来的（短改写 authored: false
     assert.deepEqual(calls, ['short']);
     assert.equal(existsSync(nodePath.join(dataDirectory, 'records')), false);
   });
+});
+
+const PASTED_ERROR = 'Error: Cannot find module "foo" imported from /app/index.ts';
+// 短改写判成手写、把报错原样抄回；完整反馈判 authored: false
+const echoComplete: Complete = (system) =>
+  Promise.resolve(
+    JSON.stringify(
+      system.includes('"corrections"')
+        ? { ...FEEDBACK, authored: false, corrections: [] }
+        : { authored: true, revised: `${PASTED_ERROR}.` },
+    ),
+  );
+
+void test('/review 修正版英文词与原文相同 → 204 不显示，完整反馈照常落记录', async () => {
+  const prompt = `看看这个报错 ${PASTED_ERROR}`;
+  await withServer('unchanged', echoComplete, async (post, dataDirectory) => {
+    const r = await post({ prompt });
+    assert.equal(r.status, 204);
+    const [record] = await waitForRecords(dataDirectory);
+    assert.equal(record?.prompt, prompt);
+    assert.equal(record.feedback?.authored, false);
+  });
+});
+
+// 短改写把中文提问整句译成英文：不是纠错
+const translateComplete: Complete = (system) =>
+  Promise.resolve(
+    JSON.stringify(
+      system.includes('"corrections"')
+        ? FEEDBACK
+        : { authored: true, revised: 'Please analyze and review the skills at /tmp/skills.' },
+    ),
+  );
+
+void test('/review 修正版把中文译成了英文 → 204 不显示', async () => {
+  await withServer('translated', translateComplete, async (post) => {
+    const r = await post({ prompt: '分析和 review /tmp/skills 这个 skills，看看有没有问题' });
+    assert.equal(r.status, 204);
+  });
+});
+
+void test('hasSameEnglishWords：只比英文词序列，标点与中文不算改动，大小写和用词算', () => {
+  assert.equal(hasSameEnglishWords('看看 Error: not found', 'Error: not found.'), true);
+  assert.equal(hasSameEnglishWords('it have bugs', 'it has bugs'), false);
+  assert.equal(hasSameEnglishWords('fix it now', 'Fix it now'), false);
 });
 
 void test('/review 短改写失败：只回 systemMessage，不附 additionalContext', async () => {
