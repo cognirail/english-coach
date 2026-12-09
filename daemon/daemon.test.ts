@@ -55,6 +55,30 @@ void test('getSkipReason：命令 / 非人输入 / 代码块 / 粘贴 / 中文 /
     ['fix this:\n```ts\nconst a = 1\n```', 'code-block'],
     ['cd /Users/me/project\ngit tag -d backup/one backup/two\ndu -sh .git', 'shell'],
     ['❯ rm -rf /opt/app && brew uninstall --cask some-app with extra words', 'shell'],
+    // 不带提示符的单行命令：常见命令名 + shell 语法才算，「git status shows …」这种句子不算
+    ['cd ~/work/app && git push origin main and then tag the release', 'shell'],
+    ['git push --force-with-lease=main:abc123 origin main for the review branch', 'shell'],
+    ['user@host-1:~/app$ python run.py --dry-run with the new config file', 'shell'],
+    ['cd /work/tool && sudo -k bin/tool install 4\nPassword:\n[tool] install finished', 'shell'],
+    ['{"mode": "dry-run", "rows": 6509297, "seconds": 172, "sessions": 164151}', 'shell'],
+    [
+      'Plannotator: plan.md (pn-0a1b2c) — Approved.\nTarget: /tmp/plan.md\n\nThe user approved.',
+      'not-human',
+    ],
+    ['[Cross-session idle notice] "room-a" is idle now, it finished a turn at noon', 'not-human'],
+    [
+      '<agent-message from="a1">\nThe subagent finished the report and found two issues',
+      'not-human',
+    ],
+    // 粘贴块只看块外的字：块外是中文就按中文跳过，块外没字算粘贴
+    [
+      '<pasted_content id="1">\nnpm notice Publishing the package to the registry now\n</pasted_content id="1">\n这些错误什么原因',
+      'chinese',
+    ],
+    [
+      '<pasted_content id="1">\nOut of memory: Killed process 4344 (python) total\n</pasted_content id="1">',
+      'paste',
+    ],
     // 句子里提到路径、只有一行：照常纠错
     ['check the report at /tmp/audit/report.md and continue the rule audit please', null],
     ['I want to check the report\nand then continue with the remaining items today', null],

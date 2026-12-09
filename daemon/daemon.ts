@@ -185,34 +185,55 @@ const WORDY_COMMANDS = new Set(
   'cat find open make head tail echo node docker python python3 which export'.split(' '),
 );
 const FLAG_OR_PATH_RE = /^(?:-{1,2}[A-Za-z]|[~./])/;
+// 单行算命令要有提示符、JSON 输出，或非英文命令名 + shell 语法（&& | ; 或 flag）
+// 2026-10-19 ~ 12-08 记录里 9 条「cd … && git …」「git push --force-with-lease …」被纠错；「git status shows …」这种句子仍照常纠
+const SINGLE_LINE_SHELL_RE = /^\s*(?:[$❯%]\s|\{")/;
+const USER_HOST_PROMPT_RE = /^\s*(?:\(\S+\)\s+)?[\w.-]+@[\w.-]+:\S*[$#]\s/; // (venv) user@host:~/dir$
+const SHELL_SYNTAX_RE = /\s(?:&&|\|\|?|;)\s|\s-{1,2}[A-Za-z]/;
 
 function isShellLine(line: string): boolean {
-  if (PROMPT_OR_OUTPUT_RE.test(line)) {
+  if (PROMPT_OR_OUTPUT_RE.test(line) || line.trimStart().startsWith('{"')) {
     return true;
   }
   const [first = '', second = ''] = line.trim().split(/\s+/, 2);
   return COMMANDS.has(first) || (WORDY_COMMANDS.has(first) && FLAG_OR_PATH_RE.test(second));
 }
 
-/** 超过一半的非空行像终端内容：粘贴的命令或输出，不是手写英文；单行须带提示符才算。 */
+/** 超过一半的非空行像终端内容：粘贴的命令或输出，不是手写英文；单行规则见 SINGLE_LINE_SHELL_RE。 */
+function isCommandLine(line: string): boolean {
+  const first = line.trim().split(/\s+/, 1)[0] ?? '';
+  return (
+    SINGLE_LINE_SHELL_RE.test(line) ||
+    USER_HOST_PROMPT_RE.test(line) ||
+    (COMMANDS.has(first) && SHELL_SYNTAX_RE.test(line))
+  );
+}
+
+// 多行时首行是命令也算：粘贴的「命令 + 输出」里输出行（Password: / [tool] 完成）不像命令，按行数过不了半
 function isShellPaste(text: string): boolean {
   const lines = text.split('\n').filter((l) => l.trim() !== '');
-  const shellLines = lines.filter((l) => isShellLine(l)).length;
-  return shellLines * 2 > lines.length && (lines.length > 1 || /^\s*[$❯%]\s/.test(text));
+  return (
+    isCommandLine(lines[0] ?? '') ||
+    (lines.length > 1 && lines.filter((l) => isShellLine(l)).length * 2 > lines.length)
+  );
 }
 
 /** 不该纠错的输入返回原因，该纠错返回 null。 */
 export function getSkipReason(prompt: string): string | null {
-  const text = prompt.trim();
+  // 粘贴块是别处来的文本（终端输出、日志），不是他写的英文；只按块外的字判断
+  const text = prompt
+    .replaceAll(/<pasted_content\b[^>]*>[\s\S]*?<\/pasted_content\b[^>]*>/g, ' ')
+    .trim();
   if (text === '') {
-    return 'empty';
+    return prompt.trim() === '' ? 'empty' : 'paste';
   }
   if (text.startsWith('/') || text.startsWith('!')) {
     return 'command';
   }
   if (
     // usage limit：Claude Code 额度重置后自动发的续跑消息（2026-11 旧记录里出现 3 次）
-    /<(task-notification|cross-session-message|system-reminder)\b|\[Artifact comment|^Your claude\.ai usage limit has reset/.test(
+    // Plannotator 审批回执、跨会话 idle 通知、子 agent 回报：工具自动发的（2026-10-21 ~ 12-09 共 17 条被纠错）
+    /<(task-notification|cross-session-message|system-reminder|agent-message)\b|\[Artifact comment|\[Cross-session |^Your claude\.ai usage limit has reset|^Plannotator: .*\(pn-[0-9a-f]+\)/.test(
       text,
     )
   ) {
